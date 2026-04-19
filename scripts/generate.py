@@ -38,6 +38,7 @@ from lib.core import (
     make_dir, write_file, md_table, summary_row,
     working_days, get_weeks, week_label, callout_type,
     get_previous_next_month, get_month_folder, yaml_tags,
+    validate_year,
 )
 
 
@@ -182,7 +183,6 @@ def build_monthly_note(theme_path, theme, year, month_num, month_folder):
     theme_slug = theme["label"].lower().replace(" ", "-").replace("_", "-")
     tags_str   = yaml_tags(theme_slug, str(year), month_name.lower())
 
-    # ── YAML front matter ───────────────────────────────────────────────────
     lines = [
         "---",
         f"created: {year:04d}-{month_num:02d}-01",
@@ -210,7 +210,6 @@ def build_monthly_note(theme_path, theme, year, month_num, month_folder):
         "",
     ]
 
-    # ── Weekly sections ─────────────────────────────────────────────────────
     weeks = get_weeks(year, month_num)
 
     for i, week_days in enumerate(weeks):
@@ -228,7 +227,6 @@ def build_monthly_note(theme_path, theme, year, month_num, month_folder):
             "",
         ]
 
-        # Build rows (one per working day + summary)
         rows = []
         for d in week_days:
             date_str = d.strftime("%b %d")
@@ -243,7 +241,6 @@ def build_monthly_note(theme_path, theme, year, month_num, month_folder):
         lines.append(md_table(theme["columns"], rows))
         lines.append("")
 
-    # ── Month at a Glance ───────────────────────────────────────────────────
     lines += [
         "---",
         "",
@@ -255,7 +252,6 @@ def build_monthly_note(theme_path, theme, year, month_num, month_folder):
     for k, v in theme["stats"]:
         lines.append(f"| {k} | {v} |")
 
-    # ── Retrospective ───────────────────────────────────────────────────────
     lines += [
         "",
         "---",
@@ -270,7 +266,6 @@ def build_monthly_note(theme_path, theme, year, month_num, month_folder):
     for k, v in theme["retro"]:
         lines.append(f"| {k} | {v} |")
 
-    # ── Navigation ──────────────────────────────────────────────────────────
     lines += [
         "",
         "---",
@@ -358,6 +353,9 @@ def main():
 
     years  = [int(y.strip()) for y in args.years.split(",")] if args.years else [args.year]
     months = [int(m.strip()) for m in args.months.split(",")] if args.months else list(range(1, 13))
+
+    for y in years:
+        validate_year(y, parser)
 
     root = os.path.expanduser(args.root) if args.root else NOTEBOOK_PATH
     make_dir(root)

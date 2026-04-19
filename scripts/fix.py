@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """
 fix.py
-----
+------
 Regenerates monthly notes with correct, properly-aligned table format.
 Overwrites existing files — run this to fix already-generated notebooks.
 
+IMPORTANT: A timestamped backup is created before any files are written.
+           Use --no-backup to skip (not recommended).
+
 Usage:
+    python3 fix.py --year 2026
+    python3 fix.py --year 2026 --theme "Daily Workflow"
+    python3 fix.py --year 2026 --month 4
+    python3 fix.py --year 2026 --no-backup
     python3 fix.py --notebook /path/to/notebook --year 2026
-    python3 fix.py --notebook /path/to/notebook --year 2026 --theme "Daily Workflow"
-    python3 fix.py --notebook /path/to/notebook --year 2026 --month 4
 """
 
 import os
 import sys
+import shutil
 import argparse
 import calendar
 from datetime import datetime, date
@@ -25,8 +31,27 @@ from lib.core import (
     make_dir, md_table, summary_row,
     working_days, get_weeks, week_label, callout_type,
     get_previous_next_month, get_month_folder, yaml_tags,
+    validate_year,
 )
 
+
+# ─── Backup ────────────────────────────────────────────────────────────────────
+
+def create_backup(notebook_path):
+    """Create a timestamped backup of the notebook folder."""
+    ts          = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = f"{notebook_path.rstrip(os.sep)}_backup_{ts}"
+    print(f"  Creating backup → {backup_path}")
+    try:
+        shutil.copytree(notebook_path, backup_path)
+        print("  Backup created.\n")
+        return backup_path
+    except Exception as e:
+        print(f"  Backup failed: {e}")
+        return None
+
+
+# ─── Note regenerator ──────────────────────────────────────────────────────────
 
 def regenerate_monthly_note(theme_path, theme, year, month_num, month_folder):
     """Regenerate a monthly note with correct tables, overwriting the existing file."""
@@ -144,13 +169,18 @@ def regenerate_monthly_note(theme_path, theme, year, month_num, month_folder):
     return True
 
 
+# ─── Main ──────────────────────────────────────────────────────────────────────
+
 def main():
     parser = argparse.ArgumentParser(description="Fix table format in monthly notes")
-    parser.add_argument("--notebook", default=None, help="Override NOTEBOOK_PATH from .env (optional)")
-    parser.add_argument("--year",  type=int, default=2026, help="Year to fix")
-    parser.add_argument("--theme", help="Specific theme label to fix (optional)")
-    parser.add_argument("--month", type=int, help="Specific month number to fix (optional)")
+    parser.add_argument("--notebook",  default=None,  help="Override NOTEBOOK_PATH from .env (optional)")
+    parser.add_argument("--year",      type=int, default=2026, help="Year to fix")
+    parser.add_argument("--theme",     help="Specific theme label to fix (optional)")
+    parser.add_argument("--month",     type=int, help="Specific month number to fix (optional)")
+    parser.add_argument("--no-backup", action="store_true", help="Skip backup (not recommended)")
     args = parser.parse_args()
+
+    validate_year(args.year, parser)
 
     notebook_path = os.path.expanduser(args.notebook) if args.notebook else NOTEBOOK_PATH
     year_path     = os.path.join(notebook_path, str(args.year))
@@ -169,6 +199,16 @@ def main():
 
     months_to_fix = [args.month] if args.month else list(range(1, 13))
 
+    # ── Backup before touching anything ────────────────────────────────────
+    backup_path = None
+    if not args.no_backup:
+        backup_path = create_backup(notebook_path)
+        if not backup_path:
+            print("Fix cancelled — backup failed. Use --no-backup to skip.")
+            sys.exit(1)
+    else:
+        print("  Skipping backup as requested.\n")
+
     print(f"Fixing tables for {args.year} in {notebook_path}\n")
     fixed = 0
 
@@ -177,7 +217,7 @@ def main():
         print(f"  {theme['label']}...")
 
         if not os.path.exists(theme_path):
-            print(f"    Folder not found — skipping")
+            print("    Folder not found — skipping")
             continue
 
         for month_num in months_to_fix:
@@ -191,7 +231,9 @@ def main():
             else:
                 print(f"    Not found: {month_folder}.md")
 
-    print(f"\nFixed {fixed} file(s). Tables are now properly formatted.\n")
+    print(f"\nFixed {fixed} file(s). Tables are now properly formatted.")
+    if backup_path:
+        print(f"Backup saved at: {backup_path}\n")
 
 
 if __name__ == "__main__":

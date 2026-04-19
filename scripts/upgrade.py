@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 upgrade.py
----------
+----------
 Upgrades an existing notebook in-place to the fixed structure while
 preserving every word of your existing notes.
 
@@ -9,27 +9,21 @@ What it does
   1. Creates a timestamped backup of your notebook
   2. For each monthly file that exists:
        - Extracts your written content (everything below the YAML block)
-       - Rebuilds the file with the fixed table structure (correct column
-         counts, aligned cells, summary rows, callout types, YAML tags)
-       - Re-injects your content into the body, above the stats section
+       - Rebuilds the file with the fixed table structure
+       - Re-injects your content into a ## Your Notes section
   3. Adds a Year Dashboard (0. Dashboard.md) if missing
   4. Adds a Leave Plan (Leave_Plan_YEAR.md) if missing
-  5. Rebuilds theme READMEs (no personal info, clean text)
-
-What it never touches
-  - Your written prose inside weekly tables
-  - Any section you have added manually
-  - Files in themes that don't exist in your notebook (skipped)
+  5. Rebuilds theme READMEs
 
 Usage
+  python3 upgrade.py --year 2026
+  python3 upgrade.py --year 2026 --dry-run
+  python3 upgrade.py --year 2026 --no-backup
   python3 upgrade.py --notebook /path/to/notebook --year 2026
-  python3 upgrade.py --notebook /path/to/your/notebook --year 2026 --dry-run
-  python3 upgrade.py --notebook /path/to/your/notebook --year 2026 --no-backup
 """
 
 import os
 import sys
-import re
 import shutil
 import argparse
 import calendar
@@ -37,149 +31,20 @@ from datetime import datetime, date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-# ── Dependency check ───────────────────────────────────────────────────────────
-try:
-    from lib.core import (
-        ORG_NAME, UNIT_NAME, NOTEBOOK_PATH, THEMES, MONTHS,
-        make_dir, md_table, summary_row,
-        working_days, get_weeks, week_label, callout_type,
-        get_previous_next_month, get_month_folder, yaml_tags,
-    )
-except ImportError:
-    print("Error: lib/core.py not found. Place it in the same directory.")
-    sys.exit(1)
-
-try:
-    from scripts.generate import build_year_dashboard, build_leave_plan
-except ImportError:
-    print("Error: scripts/generate.py not found. Place it in the same directory.")
-    sys.exit(1)
+from lib.core import (
+    ORG_NAME, UNIT_NAME, NOTEBOOK_PATH, THEMES, MONTHS,
+    make_dir, md_table, summary_row,
+    working_days, get_weeks, week_label, callout_type,
+    get_previous_next_month, get_month_folder, yaml_tags,
+    extract_user_content,          # ← shared from core, not duplicated
+    validate_year,
+)
+from scripts.generate import build_year_dashboard, build_leave_plan
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Content extraction helpers
-# ══════════════════════════════════════════════════════════════════════════════
-
-def extract_user_content(raw: str) -> str:
-    """
-    Pull out everything the user has actually written in the body of a
-    monthly note, stripping away generated scaffolding so we can re-inject
-    it into the rebuilt file.
-
-    Strategy:
-      • Strip the YAML front matter block (--- ... ---)
-      • Strip the auto-generated header (# Title, **Organisation** line)
-      • Strip callout blocks (> [!...] lines)
-      • Strip generated section headers we will rebuild:
-          ## <Theme> Log, ## Month at a Glance, ## End-of-Month Retrospective,
-          ## Navigation, ## End of Month ... Retrospective
-      • Strip the table structure rows (| ... |) and separator rows (| --- |)
-        BUT keep any non-empty cell content that lives *inside* table rows
-        as plain lines so it isn't lost.
-      • Strip footer (*File: ...*)
-
-    Returns a block of text representing the user's actual notes, which will
-    be placed under a ## Your Notes section in the upgraded file.
-    """
-    lines = raw.splitlines()
-    output = []
-    in_yaml = False
-    yaml_done = False
-    yaml_count = 0
-
-    SKIP_PATTERNS = [
-        r"^---$",
-        r"^#\s",                              # All headings (we rebuild them)
-        r"^\*\*Organisation:",                # Header line
-        r"^\*\*[A-Za-z].*\|.*\|",            # Header line variant
-        r"^>\s*\[!",                          # Callout blocks
-        r"^>\s*_?\(",                         # Callout body with placeholder
-        r"^>\s*\*\(",                         # Callout body variant
-        r"^\*File:",                          # Footer
-        r"^\*_?File:",
-    ]
-
-    SKIP_SECTION_HEADERS = {
-        "meetings log", "daily workflow log", "projects log", "ideas log",
-        "personal log", "references log", "archive log",
-        "month at a glance", "navigation", "your notes",
-    }
-
-    for line in lines:
-        stripped = line.strip()
-
-        # Handle YAML fences
-        if stripped == "---" and not yaml_done:
-            yaml_count += 1
-            if yaml_count == 1:
-                in_yaml = True
-                continue
-            elif yaml_count == 2:
-                in_yaml = False
-                yaml_done = True
-                continue
-        if in_yaml:
-            continue
-
-        # Skip generated section headers
-        if stripped.startswith("## "):
-            section = stripped[3:].lower()
-            # Strip trailing month/year qualifiers for matching
-            section_base = re.sub(r"\s*[-—]\s*(january|february|march|april|may|june|"
-                                  r"july|august|september|october|november|december)"
-                                  r".*$", "", section, flags=re.IGNORECASE).strip()
-            if section_base in SKIP_SECTION_HEADERS:
-                continue
-            # Also skip "End of Month * Retrospective" and "End-of-Month *"
-            if re.match(r"end.of.month", section_base, re.IGNORECASE):
-                continue
-
-        # Skip Week headings (### Week N —)
-        if re.match(r"^###\s+Week\s+\d+", stripped):
-            continue
-
-        # Skip generated skip patterns
-        skip = False
-        for pat in SKIP_PATTERNS:
-            if re.match(pat, stripped):
-                skip = True
-                break
-        if skip:
-            continue
-
-        # Table rows: extract non-empty cell content, skip pure structure
-        if stripped.startswith("|"):
-            # Separator row
-            if re.match(r"^\|[\s\-|]+\|$", stripped):
-                continue
-            # Data row — collect non-empty cells (skip first col which is date/label)
-            cells = [c.strip() for c in stripped.strip("|").split("|")]
-            # Remove the auto-generated first column (date) and bold Summary label
-            meaningful = [
-                c for c in cells[1:]
-                if c and c not in ("", "Pending", "New", "Closed", "Medium",
-                                   "In Progress", "**Summary**", "On Track / At Risk / Off Track")
-            ]
-            if meaningful:
-                output.append("  " + " | ".join(meaningful))
-            continue
-
-        output.append(line)
-
-    # Collapse excessive blank lines
-    collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(output)).strip()
-    return collapsed
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Monthly note rebuilder
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Monthly note rebuilder ────────────────────────────────────────────────────
 
 def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_run=False):
-    """
-    Read an existing monthly note, preserve user content, rebuild scaffolding.
-    Returns True if the file was (or would be) updated.
-    """
     with open(file_path, "r", encoding="utf-8") as f:
         raw = f.read()
 
@@ -223,7 +88,6 @@ def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_ru
         "",
     ]
 
-    # Weekly tables
     weeks = get_weeks(year, month_num)
     for i, week_days in enumerate(weeks):
         name, start, end = week_label(i, len(weeks), week_days)
@@ -254,7 +118,6 @@ def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_ru
         lines.append(md_table(theme["columns"], rows))
         lines.append("")
 
-    # Re-inject user notes (if any)
     if user_content:
         lines += [
             "---",
@@ -268,7 +131,6 @@ def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_ru
             "",
         ]
 
-    # Stats
     lines += [
         "---",
         "",
@@ -280,7 +142,6 @@ def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_ru
     for k, v in theme["stats"]:
         lines.append(f"| {k} | {v} |")
 
-    # Retrospective
     lines += [
         "",
         "---",
@@ -295,7 +156,6 @@ def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_ru
     for k, v in theme["retro"]:
         lines.append(f"| {k} | {v} |")
 
-    # Navigation
     lines += [
         "",
         "---",
@@ -310,18 +170,14 @@ def rebuild_monthly_note(file_path, theme, year, month_num, month_folder, dry_ru
         f"Upgraded: {today.isoformat()}*",
     ]
 
-    new_content = "\n".join(lines)
-
     if not dry_run:
         with open(file_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
+            f.write("\n".join(lines))
 
     return True
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Backup
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Backup ────────────────────────────────────────────────────────────────────
 
 def create_backup(notebook_path):
     ts          = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -336,9 +192,7 @@ def create_backup(notebook_path):
         return None
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Theme README rebuild
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Theme README ──────────────────────────────────────────────────────────────
 
 def rebuild_theme_readme(theme_path, theme, year, dry_run=False):
     path    = os.path.join(theme_path, "README.md")
@@ -355,9 +209,7 @@ def rebuild_theme_readme(theme_path, theme, year, dry_run=False):
             f.write(content)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Main
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(
@@ -368,6 +220,8 @@ def main():
     parser.add_argument("--no-backup", action="store_true",    help="Skip backup (not recommended)")
     parser.add_argument("--dry-run",   action="store_true",    help="Preview changes without writing")
     args = parser.parse_args()
+
+    validate_year(args.year, parser)
 
     notebook_path = os.path.expanduser(args.notebook) if args.notebook else NOTEBOOK_PATH
     year_path     = os.path.join(notebook_path, str(args.year))
@@ -385,7 +239,6 @@ def main():
     print(f"Notebook : {notebook_path}")
     print(f"Year     : {args.year}\n")
 
-    # ── Backup ─────────────────────────────────────────────────────────────
     backup_path = None
     if not args.no_backup and not args.dry_run:
         backup_path = create_backup(notebook_path)
@@ -397,7 +250,6 @@ def main():
     else:
         print("  Skipping backup as requested.\n")
 
-    # ── Upgrade each theme ─────────────────────────────────────────────────
     upgraded = 0
     skipped  = 0
     missing  = 0
@@ -411,8 +263,6 @@ def main():
             continue
 
         print(f"  Upgrading: {theme['label']}")
-
-        # Rebuild theme README
         rebuild_theme_readme(theme_path, theme, args.year, dry_run=args.dry_run)
 
         for month_num, month_folder in MONTHS:
@@ -431,7 +281,6 @@ def main():
             )
             upgraded += 1
 
-    # ── Dashboard & Leave Plan ─────────────────────────────────────────────
     print()
 
     dashboard_path = os.path.join(year_path, "0. Dashboard.md")
@@ -450,7 +299,6 @@ def main():
     else:
         print(f"  Leave Plan already exists — keeping it.")
 
-    # ── Summary ────────────────────────────────────────────────────────────
     print(f"""
 {'─' * 50}
 {'DRY RUN complete — no files were written.' if args.dry_run else 'Upgrade complete.'}
@@ -463,11 +311,10 @@ def main():
 
 What to do next:
   1. Open Obsidian and inspect a few monthly notes.
-  2. Any notes extracted from your old content will appear in a
-     "## Your Notes" section — move them into the table cells above.
-  3. Delete "## Your Notes" sections once you've migrated the content.
-  4. Run the Leave Plan / Dashboard manually if you had custom versions.
-{'  5. Delete the backup once satisfied: ' + str(backup_path) if backup_path else ''}
+  2. Any notes extracted from your old content appear in ## Your Notes.
+     Move them into the table cells above, then delete that section.
+  3. Run the Leave Plan / Dashboard manually if you had custom versions.
+{'  4. Delete the backup once satisfied: ' + str(backup_path) if backup_path else ''}
 """)
 
 

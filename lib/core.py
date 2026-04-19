@@ -6,6 +6,12 @@ Shared core module for notebook generation scripts.
 Contains all common constants, themes, and helper functions.
 
 Fixes applied:
+  - .env path now resolves to repo root (not lib/ directory)
+  - .gitignore guard warns if .env is not listed
+  - sys.exit(1) replaced with NotebookConfigError exception
+  - REPO_PATH default fixed to repo root
+  - DEFAULT_ROOT removed (was deprecated)
+  - extract_user_content() moved here from sync.py / upgrade.py
   - Meetings table reduced from 9 to 6 columns (usable width)
   - get_weeks() now groups by calendar week within the month, not ISO week
   - Summary row column count correctly derived from header
@@ -17,28 +23,94 @@ Fixes applied:
 """
 
 import os
+import re
 import sys
 import calendar
 from datetime import datetime, date
 
 
+# ─── Custom exception ──────────────────────────────────────────────────────────
+
+class NotebookConfigError(Exception):
+    """Raised when .env is missing or required keys are absent."""
+    pass
+
+
 # ─── .env loader ───────────────────────────────────────────────────────────────
+
+def _find_env_file():
+    """
+    Locate the .env file by checking (in order):
+      1. Repo root  — two levels up from lib/core.py
+      2. Current working directory
+    Returns the path if found, else None.
+    """
+    lib_dir  = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.dirname(lib_dir)          # one level up from lib/
+
+    candidates = [
+        os.path.join(repo_root, ".env"),           # ← correct default
+        os.path.join(os.getcwd(), ".env"),          # fallback: cwd
+    ]
+
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+
+    return None
+
+
+def _check_gitignore(env_path):
+    """
+    Warn if .env is not listed in the nearest .gitignore.
+    Checks the directory containing the .env file and its parent.
+    """
+    env_dir = os.path.dirname(env_path)
+    gitignore_candidates = [
+        os.path.join(env_dir, ".gitignore"),
+        os.path.join(os.path.dirname(env_dir), ".gitignore"),
+    ]
+
+    for gi_path in gitignore_candidates:
+        if os.path.isfile(gi_path):
+            with open(gi_path, "r", encoding="utf-8") as f:
+                contents = f.read()
+            if ".env" in contents:
+                return   # all good
+            break        # found a .gitignore but .env not in it — warn below
+
+    print(
+        "\n  WARNING: .env does not appear to be in .gitignore.\n"
+        "  Your credentials (NOTEBOOK_PATH, ORG_NAME, UNIT_NAME) may be\n"
+        "  accidentally committed to your public repo.\n"
+        "  Add '.env' to your .gitignore file immediately.\n"
+    )
+
 
 def load_env(env_file=None):
     """
-    Load configuration from a .env file located next to this script.
+    Load configuration from a .env file.
+    Searches repo root then cwd if no explicit path is given.
     Returns a dict of all key=value pairs found.
+    Raises NotebookConfigError if the file cannot be found.
     """
     if env_file is None:
-        env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+        env_file = _find_env_file()
 
-    if not os.path.isfile(env_file):
-        print(
-            "\nError: .env file not found at: " + env_file + "\n\n"
-            "  1. Copy .env.example -> .env  (in the repo folder)\n"
-            "  2. Fill in your values — see .env.example for all keys\n"
+    if env_file is None or not os.path.isfile(env_file):
+        lib_dir   = os.path.dirname(os.path.abspath(__file__))
+        repo_root = os.path.dirname(lib_dir)
+        raise NotebookConfigError(
+            "\nError: .env file not found.\n\n"
+            "  Checked:\n"
+            f"    {os.path.join(repo_root, '.env')}\n"
+            f"    {os.path.join(os.getcwd(), '.env')}\n\n"
+            "  To fix:\n"
+            "    1. cp .env.example .env\n"
+            "    2. Fill in your values — see .env.example for all keys\n"
         )
-        sys.exit(1)
+
+    _check_gitignore(env_file)
 
     config = {}
     with open(env_file, "r", encoding="utf-8") as f:
@@ -54,6 +126,7 @@ def load_env(env_file=None):
 def get_config():
     """
     Load and validate .env. All scripts call this to get their settings.
+    Raises NotebookConfigError on missing file or missing required keys.
     """
     cfg = load_env()
 
@@ -70,29 +143,33 @@ def get_config():
     ]
 
     if missing:
-        print("\nMissing required values in your .env file:\n")
-        for m in missing:
-            print(m)
-        print("\nOpen your .env file and fill in the missing values.\n")
-        sys.exit(1)
+        raise NotebookConfigError(
+            "\nMissing required values in your .env file:\n\n"
+            + "\n".join(missing)
+            + "\n\nOpen your .env file and fill in the missing values.\n"
+        )
 
     return cfg
 
 
 # ─── Config (loaded from .env at import time) ──────────────────────────────────
-# All scripts import ORG_NAME, UNIT_NAME, NOTEBOOK_PATH directly from here.
-_cfg          = get_config()
+
+try:
+    _cfg = get_config()
+except NotebookConfigError as e:
+    print(e)
+    sys.exit(1)
+
 ORG_NAME      = _cfg["ORG_NAME"]
 UNIT_NAME     = _cfg["UNIT_NAME"]
 NOTEBOOK_PATH = _cfg["NOTEBOOK_PATH"]
-REPO_PATH     = _cfg.get("REPO_PATH", os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_ROOT  = None   # Deprecated — use NOTEBOOK_PATH from .env
+
+# REPO_PATH defaults to the actual repo root (parent of lib/), not lib/ itself
+_lib_dir  = os.path.dirname(os.path.abspath(__file__))
+REPO_PATH = _cfg.get("REPO_PATH", os.path.dirname(_lib_dir))
 
 
 # ─── Themes ────────────────────────────────────────────────────────────────────
-# Column counts capped at 7 so tables fit in Obsidian's reading pane.
-# Each theme has a rationalized set of columns, a default_row lambda,
-# stats, and retro sections.
 
 THEMES = [
     {
@@ -106,7 +183,6 @@ THEMES = [
             ("Meetings Rescheduled", ""),
             ("Status", "In Progress"),
         ],
-        # Reduced from 9 → 6 cols. Agenda/Key Decisions merged; Owner dropped.
         "columns": ["Date", "Time", "Meeting Title", "Attendees", "Key Decisions / Actions", "Status"],
         "default_row": lambda d, day: [d, "", "", "", "", "Pending"],
         "retro": [
@@ -149,7 +225,6 @@ THEMES = [
             ("Overdue Items", ""),
             ("Status", "In Progress"),
         ],
-        # Reduced from 8 → 7 cols.
         "columns": ["Date", "Project", "Milestone / Task", "Priority", "Due Date", "Status", "Notes"],
         "default_row": lambda d, day: [d, "", "", "Medium", "", "Pending", ""],
         "retro": [
@@ -240,6 +315,7 @@ THEMES = [
 ]
 
 # ─── Month definitions ──────────────────────────────────────────────────────────
+
 MONTHS = [
     (1,  "1. January"),  (2,  "2. February"), (3,  "3. March"),
     (4,  "4. April"),    (5,  "5. May"),       (6,  "6. June"),
@@ -248,6 +324,7 @@ MONTHS = [
 ]
 
 WEEK_NAMES = ["Foundation", "Preparation", "Execution", "Completion", "Closing", "Wrap-up"]
+
 
 # ─── File helpers ───────────────────────────────────────────────────────────────
 
@@ -260,6 +337,7 @@ def write_file(path, content, overwrite=False):
     """
     Write file.  By default preserves existing files (safe for generate).
     Pass overwrite=True when regenerating (fix, add_year refresh).
+    Returns True if written, False if skipped.
     """
     if not overwrite and os.path.exists(path):
         return False
@@ -274,17 +352,15 @@ def md_table(columns, rows):
     """
     Generate a properly-formatted Markdown table.
     Each cell is padded to the column's max width for alignment.
-    Rows that are shorter than columns are right-padded with empty strings.
+    Rows shorter than columns are right-padded with empty strings.
     """
     n = len(columns)
 
-    # Normalise row length
     normalised = []
     for row in rows:
         cells = list(row) + [""] * max(0, n - len(row))
         normalised.append([str(c) for c in cells[:n]])
 
-    # Compute column widths
     widths = [len(col) for col in columns]
     for row in normalised:
         for i, cell in enumerate(row):
@@ -301,8 +377,7 @@ def md_table(columns, rows):
 
 def summary_row(columns):
     """Return a summary row tuple the correct width for a given column list."""
-    row = ["**Summary**"] + [""] * (len(columns) - 1)
-    return row
+    return ["**Summary**"] + [""] * (len(columns) - 1)
 
 
 # ─── Date helpers ───────────────────────────────────────────────────────────────
@@ -319,11 +394,7 @@ def working_days(year, month):
 def get_weeks(year, month):
     """
     Group working days into calendar weeks (Mon-Sun boundary).
-    This avoids the ISO week bug where a month starting on e.g. Wednesday
-    would place Mon/Tue of that week in a different ISO week group.
-
-    Returns a list of lists, each inner list being the working days of one week,
-    ordered by week start (Monday).
+    Returns a list of lists, each inner list being the working days of one week.
     """
     days = working_days(year, month)
     if not days:
@@ -331,12 +402,10 @@ def get_weeks(year, month):
 
     weeks = {}
     for d in days:
-        # Use (year_of_monday, iso_week) as key so Jan weeks never bleed into Dec
         iso = d.isocalendar()
-        key = (iso[0], iso[1])          # (iso_year, iso_week)
+        key = (iso[0], iso[1])
         weeks.setdefault(key, []).append(d)
 
-    # Sort by key so weeks appear in chronological order
     return [weeks[k] for k in sorted(weeks)]
 
 
@@ -399,3 +468,105 @@ def yaml_tags(*tags):
     """
     quoted = ", ".join(f'"{t}"' for t in tags)
     return f"[{quoted}]"
+
+
+# ─── Year validation ────────────────────────────────────────────────────────────
+
+def validate_year(year, parser=None):
+    """
+    Validate that year is within a sensible range (2000–2100).
+    Calls parser.error() if a parser is supplied, else raises ValueError.
+    """
+    if not (2000 <= year <= 2100):
+        msg = f"--year must be between 2000 and 2100, got {year}"
+        if parser:
+            parser.error(msg)
+        raise ValueError(msg)
+
+
+# ─── Content extraction (shared by sync.py and upgrade.py) ─────────────────────
+
+def extract_user_content(raw: str) -> str:
+    """
+    Pull out everything the user has typed, stripping generated scaffolding.
+    Non-empty table cell values are preserved as plain lines.
+    Returns an empty string if there is nothing meaningful to keep.
+    """
+    lines     = raw.splitlines()
+    output    = []
+    in_yaml   = False
+    yaml_done = False
+    yaml_fences = 0
+
+    SKIP_PATTERNS = [
+        r"^---$",
+        r"^#\s",
+        r"^\*\*Organisation:",
+        r"^\*\*[A-Za-z].*\|.*\|",
+        r"^>\s*\[!",
+        r"^>\s*_?\(",
+        r"^>\s*\*\(",
+        r"^\*File:",
+        r"^\*_?File:",
+    ]
+
+    SKIP_SECTION_BASES = {
+        "meetings log", "daily workflow log", "projects log", "ideas log",
+        "personal log", "references log", "archive log",
+        "month at a glance", "navigation", "your notes",
+    }
+
+    AUTO_CELL_VALUES = {
+        "", "pending", "new", "closed", "medium", "in progress",
+        "**summary**", "on track / at risk / off track",
+    }
+
+    for line in lines:
+        stripped = line.strip()
+
+        if stripped == "---" and not yaml_done:
+            yaml_fences += 1
+            if yaml_fences == 1:
+                in_yaml = True
+                continue
+            elif yaml_fences == 2:
+                in_yaml = False
+                yaml_done = True
+                continue
+        if in_yaml:
+            continue
+
+        if stripped.startswith("## "):
+            section = stripped[3:].lower()
+            base = re.sub(
+                r"\s*[-—]\s*(january|february|march|april|may|june|"
+                r"july|august|september|october|november|december).*$",
+                "", section, flags=re.IGNORECASE,
+            ).strip()
+            if base in SKIP_SECTION_BASES:
+                continue
+            if re.match(r"end.of.month", base, re.IGNORECASE):
+                continue
+
+        if re.match(r"^###\s+Week\s+\d+", stripped):
+            continue
+
+        if any(re.match(p, stripped) for p in SKIP_PATTERNS):
+            continue
+
+        if stripped.startswith("|"):
+            if re.match(r"^\|[\s\-|]+\|$", stripped):
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            meaningful = [
+                c for c in cells[1:]
+                if c.lower() not in AUTO_CELL_VALUES
+            ]
+            if meaningful:
+                output.append("  " + " | ".join(meaningful))
+            continue
+
+        output.append(line)
+
+    collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(output)).strip()
+    return collapsed
